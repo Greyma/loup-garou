@@ -33,7 +33,7 @@ const GameLobby: React.FC<GameLobbyProps> = ({ socket, gameCode, narratorCode, p
       return;
     }
     try {
-      await startGame(gameCode);
+      await startGame(gameCode, narratorCode);
       // Utiliser le narratorCode pour sécuriser le lien du narrateur
       router.push(`/narrator/${narratorCode || gameCode}`);
     } catch (err) {

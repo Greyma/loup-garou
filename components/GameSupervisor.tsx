@@ -212,6 +212,8 @@ const GameSupervisor: React.FC<GameSupervisorProps> = ({ socket, gameCode }) => 
     });
 
     return () => {
+      Object.values(speakingTimers).forEach(clearTimeout);
+      socket.off("player_speaking");
       socket.off("player_list");
       socket.off("voice_updated");
       socket.off("audio_updated_by_role");

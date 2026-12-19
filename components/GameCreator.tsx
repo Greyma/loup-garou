@@ -37,8 +37,15 @@ const GameCreator: React.FC<GameCreatorProps> = ({
       const { code, narratorCode } = await createGame();
       setGameCode(code);
       setNarratorCode(narratorCode);
-      socket.emit("join_room", code);
-      socket.emit("set_game_settings", { maxPlayers, roles });
+      // Le narrateur prouve son rôle avec le narratorCode avant toute action
+      socket.emit("claim_narrator", { narratorCode }, (res: { ok: boolean; error?: string }) => {
+        if (!res?.ok) {
+          alert("Erreur : " + (res?.error || "Code narrateur refusé"));
+          return;
+        }
+        socket.emit("join_room", code);
+        socket.emit("set_game_settings", { roomCode: code, maxPlayers, roles });
+      });
     } catch (err) {
       console.error("Erreur création partie :", err);
       alert("Erreur : " + (err instanceof Error ? err.message : "Impossible de créer la partie"));

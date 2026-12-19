@@ -92,4 +92,4 @@ const PlayerCircle: React.FC<PlayerCircleProps> = ({
   );
 };
 
-export default PlayerCircle;
+export default React.memo(PlayerCircle);

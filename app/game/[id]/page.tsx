@@ -1,7 +1,8 @@
 "use client";
 import React, { useState, useEffect, useCallback } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { io, Socket } from "socket.io-client";
+import { Socket } from "socket.io-client";
+import { createSocket, isUnauthorizedError } from "@/lib/socket";
 import PlayerCircle from "@/components/PlayerCircle";
 import SpectatorList from "@/components/SpectatorList";
 import VoiceChat from "@/components/VoiceChat";
@@ -121,12 +122,21 @@ const GamePage = () => {
   }, []);
 
   useEffect(() => {
-    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "/";
-    const isProxied = !process.env.NEXT_PUBLIC_BACKEND_URL;
-    const newSocket = io(backendUrl, {
-      ...(isProxied ? { transports: ["polling"] } : {}),
-    });
+    // Pas de token → retour à l'accueil (le serveur refuse les sockets non authentifiés)
+    if (!localStorage.getItem("token")) {
+      router.push("/");
+      return;
+    }
+    const newSocket = createSocket();
     setSocket(newSocket);
+
+    // Token invalide/expiré → on le supprime et on renvoie vers l'accueil pour se reconnecter
+    newSocket.on("connect_error", (err) => {
+      if (isUnauthorizedError(err)) {
+        localStorage.removeItem("token");
+        router.push("/");
+      }
+    });
 
     // Récupérer le rôle et le nom depuis localStorage
     const savedRole = localStorage.getItem("userRole");
@@ -149,26 +159,14 @@ const GamePage = () => {
         newSocket.emit("set_role", { role });
       }
 
-      const tkn = localStorage.getItem("token");
-      if (tkn) {
-        try {
-          const payload = JSON.parse(atob(tkn.split(".")[1]));
-          if (payload.id || payload.userId) {
-            newSocket.emit("register_user", {
-              userId: payload.id || payload.userId,
-              role: role || "player",
-              name: name || undefined,
-            });
-          }
-        } catch {
-          // Token non-JWT
-        }
-      }
+      // L'identité est vérifiée côté serveur via le JWT du handshake
+      newSocket.emit("register_user", {
+        role: role || "player",
+        name: name || undefined,
+      });
 
-      if (gameCode) {
-        // Petit délai pour que register_user soit traité avant join_room
-        setTimeout(() => newSocket.emit("join_room", gameCode), 50);
-      }
+      // Les événements d'un même socket sont traités dans l'ordre : pas besoin de délai
+      if (gameCode) newSocket.emit("join_room", gameCode);
     };
 
     // Se reconnecter automatiquement quand le socket (re)connecte
@@ -356,8 +354,8 @@ const GamePage = () => {
           const remaining = Math.max(0, Math.ceil((voteDeadline - Date.now()) / 1000));
           setVoteTimeLeft(remaining);
         }
-        // Redemander la liste des joueurs pour resync l'etat
-        socket.emit("join_room", gameCode);
+        // Resync léger : le serveur ne renvoie l'état qu'à ce socket (plus de join_room complet)
+        socket.emit("resync", { roomCode: gameCode });
       }
     };
 

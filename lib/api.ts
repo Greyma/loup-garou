@@ -98,8 +98,8 @@ export const joinGameWithRole = async (gameCode: string): Promise<{ code: string
 };
 
 // Démarrer une partie
-export const startGame = async (gameCode: string): Promise<{ message: string; code: string }> => {
-  const response = await api.post<{ message: string; code: string }>(`/game/start/${gameCode}`);
+export const startGame = async (gameCode: string, narratorCode: string): Promise<{ message: string; code: string }> => {
+  const response = await api.post<{ message: string; code: string }>(`/game/start/${gameCode}`, { narratorCode });
   return response.data;
 };
 

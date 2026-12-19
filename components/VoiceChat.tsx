@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
-import io, { Socket } from "socket.io-client";
+import { Socket } from "socket.io-client";
+import { createSocket } from "@/lib/socket";
 import { Device, types as mediasoupTypes } from "mediasoup-client";
 
 interface VoiceChatProps {
@@ -55,7 +56,6 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
   } | null>(null);
 
   const audioElementsRef = useRef<Record<string, HTMLAudioElement>>({});
-  const remoteAnalysersRef = useRef<Record<string, AnalyserNode>>({});
   const voicePermissionsRef = useRef(voicePermissions);
   const gameSocketRef = useRef<Socket | null>(gameSocket ?? null);
 
@@ -77,7 +77,8 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
       analyser.getByteFrequencyData(dataArray);
       const average = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
       const isSpeaking = average > SPEAKING_THRESHOLD;
-      onSpeakingChange?.(peerId, isSpeaking);
+      // L'indicateur "parle" est affiché via le broadcast serveur (player_speaking),
+      // indexé par gameSocketId : pas de setState local ici (évitait des re-renders inutiles).
 
       // Pour le micro local, envoyer l'état au serveur pour broadcast
       if (peerId === "local" && socketRef.current?.connected) {
@@ -90,7 +91,7 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
         }
       }
     },
-    [onSpeakingChange, gameCode]
+    [gameCode]
   );
 
   const setupAudioAnalyser = useCallback(
@@ -216,11 +217,7 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
     // Flag de cancellation pour éviter les actions après unmount (React StrictMode)
     let cancelled = false;
 
-    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "";
-    const isProxied = !process.env.NEXT_PUBLIC_BACKEND_URL;
-    const socket = io(`${backendUrl}/voice-chat`, {
-      transports: isProxied ? ["polling"] : ["polling", "websocket"],
-      upgrade: !isProxied,
+    const socket = createSocket("/voice-chat", {
       reconnectionAttempts: 5,
       reconnectionDelay: 1000,
       timeout: 20000,
@@ -657,33 +654,13 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
     return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
   }, []);
 
-  // Créer des analyseurs pour les nouveaux streams distants
-  useEffect(() => {
-    Object.entries(remoteStreams).forEach(([peerId, stream]) => {
-      if (stream && !remoteAnalysersRef.current[peerId]) {
-        const analyser = setupAudioAnalyser(stream);
-        if (analyser) {
-          remoteAnalysersRef.current[peerId] = analyser;
-        }
-      }
-    });
-    // Nettoyer les analyseurs pour les streams supprimés
-    for (const peerId of Object.keys(remoteAnalysersRef.current)) {
-      if (!remoteStreams[peerId]) {
-        delete remoteAnalysersRef.current[peerId];
-      }
-    }
-  }, [remoteStreams, setupAudioAnalyser]);
-
-  // Vérification des niveaux audio (détection de parole)
+  // Détection de parole du micro local uniquement (les flux distants ne sont plus analysés :
+  // l'état "parle" de chacun arrive déjà par le serveur)
   useEffect(() => {
     speakingCheckIntervalRef.current = setInterval(() => {
       if (localAnalyserRef.current && !isMuted) {
         checkAudioLevel(localAnalyserRef.current, "local");
       }
-      Object.entries(remoteAnalysersRef.current).forEach(([peerId, analyser]) => {
-        checkAudioLevel(analyser, peerId);
-      });
     }, 300);
 
     return () => {

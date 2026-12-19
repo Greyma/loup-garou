@@ -146,4 +146,4 @@ const PlayerBubble: React.FC<PlayerBubbleProps> = ({
   );
 };
 
-export default PlayerBubble;
+export default React.memo(PlayerBubble);

@@ -2,7 +2,8 @@
 import React, { useState, useEffect } from "react";
 import { motion } from "framer-motion";
 import { useRouter } from "next/navigation";
-import { io, Socket } from "socket.io-client";
+import { Socket } from "socket.io-client";
+import { createSocket } from "@/lib/socket";
 import GameList from "@/components/GameList";
 import GameCreator from "@/components/GameCreator";
 import GameLobby from "@/components/GameLobby";
@@ -78,13 +79,9 @@ const NarratorPage = () => {
   }, [router]);
 
   // Initialise Socket.io et charge les rôles une fois authentifié
-  const initializeSocketAndRoles = (token: string) => {
-    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "/";
-    const isProxied = !process.env.NEXT_PUBLIC_BACKEND_URL;
-    const newSocket = io(backendUrl, {
-      auth: { token },
-      ...(isProxied ? { transports: ["polling"] } : {}),
-    });
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const initializeSocketAndRoles = (_token: string) => {
+    const newSocket = createSocket();
     setSocket(newSocket);
 
     getRoles()

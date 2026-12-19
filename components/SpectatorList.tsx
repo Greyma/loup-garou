@@ -36,4 +36,4 @@ const SpectatorList: React.FC<SpectatorListProps> = ({ spectators }) => {
   );
 };
 
-export default SpectatorList;
+export default React.memo(SpectatorList);

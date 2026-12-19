@@ -35,8 +35,10 @@ const Chat: React.FC<ChatProps> = ({ socket, gameCode, userName }) => {
   useEffect(() => {
     if (!socket) return;
 
-    // Rejoindre le chat de la partie
-    socket.emit("join_chat", { gameCode, userName });
+    // Rejoindre le chat de la partie (et à nouveau après chaque reconnexion)
+    const joinChat = () => socket.emit("join_chat", { gameCode, userName });
+    joinChat();
+    socket.on("connect", joinChat);
 
     // Écouter les messages
     socket.on("chat_message", (message: Message) => {
@@ -72,6 +74,7 @@ const Chat: React.FC<ChatProps> = ({ socket, gameCode, userName }) => {
     });
 
     return () => {
+      socket.off("connect", joinChat);
       socket.off("chat_message");
       socket.off("chat_user_joined");
       socket.off("chat_user_left");

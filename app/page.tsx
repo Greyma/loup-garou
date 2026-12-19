@@ -2,7 +2,6 @@
 import React, { useState, useEffect } from "react";
 import { motion } from "framer-motion";
 import { useRouter } from "next/navigation";
-import { io, Socket } from "socket.io-client";
 import { registerUser, loginUser, joinGameWithRole, watchGame } from "@/lib/api";
 
 // Ajout de styles globaux pour les effets spéciaux
@@ -53,7 +52,6 @@ const Home: React.FC = () => {
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
   const [code, setCode] = useState("");
-  const [socket, setSocket] = useState<Socket | null>(null);
   const [hasExistingName, setHasExistingName] = useState(false);
   const router = useRouter();
   useEffect(() => {
@@ -68,18 +66,7 @@ const Home: React.FC = () => {
      } else {
        setNameModalOpen(true);
      }
- 
-     const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "/";
-     // Vercel ne supporte pas le proxy WebSocket → polling uniquement via rewrite
-     const isProxied = !process.env.NEXT_PUBLIC_BACKEND_URL;
-     const newSocket = io(backendUrl, {
-       ...(isProxied ? { transports: ["polling"] } : {}),
-     });
-     setSocket(newSocket);
- 
-     return () => {
-       newSocket.disconnect();
-     };
+     // Plus de socket ici : la page de jeu ouvre sa propre connexion authentifiée
    }, [router]);
  
    const handleNameSubmit = async (e: React.FormEvent) => {
@@ -98,8 +85,12 @@ const Home: React.FC = () => {
          return;
        }
 
-       // Nouveau nom ou premier login → créer/login
-       await registerUser(name.trim(), name.trim());
+       // Nouveau nom ou premier login → créer (si besoin) puis login
+       try {
+         await registerUser(name.trim(), name.trim());
+       } catch {
+         // Le compte existe déjà : on passe directement au login
+       }
        const res = await loginUser(name.trim(), name.trim()) as { data: { token: string } } | string;
        const newToken = typeof res === 'string' ? res : res.data.token;
        localStorage.setItem("token", newToken);
@@ -121,7 +112,7 @@ const Home: React.FC = () => {
  
  
    const handleJoinGame = async () => {
-     if (!socket || !code.trim()) {
+     if (!code.trim()) {
        alert("Veuillez entrer un code valide.");
        return;
      }
@@ -129,7 +120,6 @@ const Home: React.FC = () => {
        const { code: gameCode, role: assignedRole } = await joinGameWithRole(code);
        // Si le serveur a forcé le rôle en spectateur (partie pleine)
        const finalRole = assignedRole || "player";
-       socket.emit("set_role", { role: finalRole });
        localStorage.setItem("userRole", finalRole);
        localStorage.setItem("userName", name);
        if (finalRole === "spectator") {
@@ -148,14 +138,12 @@ const Home: React.FC = () => {
    };
 
    const handleWatchGame = async () => {
-     if (!socket || !code.trim()) {
+     if (!code.trim()) {
        alert("Veuillez entrer un code valide.");
        return;
      }
      try {
        const gameCode: string = await watchGame(code);
-       // Définir le rôle comme spectateur
-       socket.emit("set_role", { role: "spectator" });
        // Stocker le rôle dans localStorage pour la page de jeu
        localStorage.setItem("userRole", "spectator");
        localStorage.setItem("userName", name);

@@ -1,7 +1,8 @@
 "use client";
 import React, { useState, useEffect } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { io, Socket } from "socket.io-client";
+import { Socket } from "socket.io-client";
+import { createSocket, isUnauthorizedError } from "@/lib/socket";
 import GameSupervisor from "@/components/GameSupervisor";
 import { loginUser, resolveNarratorCode } from "@/lib/api";
 import { motion } from "framer-motion";
@@ -71,7 +72,8 @@ const NarratorSupervisorPage = () => {
     };
   }, [codeGame]);
 
-  const initializeSocket = async (token: string) => {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const initializeSocket = async (_token: string) => {
     if (!codeGame) {
       router.push("/narrator");
       return;
@@ -83,36 +85,24 @@ const NarratorSupervisorPage = () => {
       setResolvedGameCode(resolved.code);
       setIsAuthorized(true);
 
-      const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "/";
-      const isProxied = !process.env.NEXT_PUBLIC_BACKEND_URL;
-      const newSocket = io(backendUrl, {
-        auth: { token },
-        reconnectionAttempts: 5,
-        ...(isProxied ? { transports: ["polling"] } : {}),
-      });
+      const newSocket = createSocket("", { reconnectionAttempts: 5 });
       setSocket(newSocket);
 
-      // Extraire le userId du token pour register_user
-      let narratorUserId: string | null = null;
-      let narratorName: string | null = null;
-      try {
-        const payload = JSON.parse(atob(token.split(".")[1]));
-        narratorUserId = payload.id || payload.userId || null;
-        narratorName = payload.username || payload.name || null;
-      } catch { /* token non-JWT */ }
-
-      // (Re)initialiser le rôle et la room à chaque connexion/reconnexion
+      // (Re)initialiser le rôle et la room à chaque connexion/reconnexion.
+      // Le rôle narrateur est accordé par le serveur uniquement si le narratorCode est valide.
       const setupNarrator = () => {
-        newSocket.emit("set_role", { role: "narrator" });
-        if (narratorUserId) {
-          newSocket.emit("register_user", {
-            userId: narratorUserId,
-            role: "narrator",
-            name: narratorName || "Narrateur",
-          });
-        }
-        // Petit délai pour que set_role + register_user soient traités avant join_room
-        setTimeout(() => newSocket.emit("join_room", resolved.code), 50);
+        newSocket.emit(
+          "claim_narrator",
+          { narratorCode: codeGame },
+          (res: { ok: boolean; error?: string }) => {
+            if (!res?.ok) {
+              setIsAuthorized(false);
+              return;
+            }
+            newSocket.emit("register_user", { role: "narrator" });
+            newSocket.emit("join_room", resolved.code);
+          }
+        );
       };
 
       newSocket.on("connect", () => {
@@ -128,6 +118,11 @@ const NarratorSupervisorPage = () => {
 
       newSocket.on("connect_error", (err) => {
         console.error("Erreur Socket.io :", err.message);
+        if (isUnauthorizedError(err)) {
+          // Token expiré : on redemande la connexion
+          localStorage.removeItem("token");
+          setIsAuthenticated(false);
+        }
         setIsLoading(false);
         setAuthError("Connexion au serveur échouée");
       });
