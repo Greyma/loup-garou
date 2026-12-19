@@ -8,6 +8,7 @@ interface Player {
   role?: string;
   canSpeak: boolean;
   isEliminated?: boolean;
+  isAfk?: boolean;
 }
 
 interface PlayerCircleProps {
@@ -77,6 +78,7 @@ const PlayerCircle: React.FC<PlayerCircleProps> = ({
               isSpeaking={speakingPlayers[player.id] || false}
               isDay={isDay}
               isEliminated={player.isEliminated}
+              isAfk={player.isAfk}
               index={index}
               isSelf={player.id === currentSocketId}
             />

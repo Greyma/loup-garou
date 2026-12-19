@@ -115,6 +115,78 @@ export const getRoles = async (): Promise<Role[]> => {
   return response.data;
 };
 
+// Connexion avec le type de compte (narrateur ou joueur)
+export const loginWithRole = async (username: string, password: string): Promise<{ token: string; role: string }> => {
+  const response = await api.post<{ token: string; role?: string }>("/auth/login", { username, password });
+  return { token: response.data.token, role: response.data.role || "player" };
+};
+
+// Profil du compte connecté
+export const getMe = async (): Promise<{ username: string; role: string }> => {
+  const response = await api.get<{ username: string; role: string }>("/auth/me");
+  return response.data;
+};
+
+// ── Monitoring (compte narrateur) ──
+export interface MetricBucket {
+  t: string;
+  http: number;
+  socketEvents: number;
+  requests: number;
+  errors: number;
+  http4xx: number;
+  pageViews: number;
+  socketConnects: number;
+  socketsMax: number;
+  voiceMax: number;
+  roomsMax: number;
+  httpMsAvg: number;
+  httpMsMax: number;
+  cpuPct: number;
+  mediaCpuPct: number;
+  memMb: number;
+}
+
+export interface LiveStats {
+  sockets: number;
+  voice: number;
+  rooms: number;
+  memMb: number;
+  cpuPct: number;
+  mediaCpuPct: number;
+  uptimeS: number;
+  usersToday: number;
+  gamesInProgress: number;
+  totalUsers?: number;
+}
+
+export interface MetricsResponse {
+  range: string;
+  tz: string;
+  bucket: { unit: string; binSize: number; ms: number };
+  series: MetricBucket[];
+  totals: Record<string, number>;
+  peaks: {
+    requestsPerMinute: { value: number; t: string } | null;
+    connections: { value: number; t: string } | null;
+    voice: { value: number; t: string } | null;
+  };
+  heatmap: { dow: number; hour: number; reqAvg: number; connAvg: number; connMax: number }[];
+  topHours: { t: string; requests: number; http: number; socketEvents: number; connections: number; voice: number }[];
+  dailyUsers: { day: string; users: number }[];
+  live: LiveStats;
+}
+
+export const getMetrics = async (range: string, tz: string): Promise<MetricsResponse> => {
+  const response = await api.get<MetricsResponse>("/admin/metrics", { params: { range, tz } });
+  return response.data;
+};
+
+export const getLiveStats = async (): Promise<LiveStats> => {
+  const response = await api.get<LiveStats>("/admin/live");
+  return response.data;
+};
+
 // Gestion des erreurs globales (optionnel)
 api.interceptors.response.use(
   (response) => response,

@@ -9,6 +9,7 @@ interface PlayerBubbleProps {
   isSpeaking: boolean;
   isDay: boolean;
   isEliminated?: boolean;
+  isAfk?: boolean;
   index?: number;
   style?: React.CSSProperties;
   isSelf?: boolean;
@@ -62,6 +63,7 @@ const PlayerBubble: React.FC<PlayerBubbleProps> = ({
   isSpeaking,
   isDay,
   isEliminated = false,
+  isAfk = false,
   index = 0,
   isSelf = false,
 }) => {
@@ -71,7 +73,7 @@ const PlayerBubble: React.FC<PlayerBubbleProps> = ({
   return (
     <motion.div
       initial={{ opacity: 0, y: 20, scale: 0.8 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
+      animate={{ opacity: isAfk && !isEliminated ? 0.55 : 1, y: 0, scale: 1 }}
       transition={{ duration: 0.4, delay: index * 0.05, type: "spring", stiffness: 200 }}
       className={`player-card ${isEliminated ? "player-card--eliminated" : ""} ${
         canSpeak ? "player-card--active" : ""
@@ -112,6 +114,9 @@ const PlayerBubble: React.FC<PlayerBubbleProps> = ({
       <div className="player-card__info">
         <span className="player-card__name" title={name}>
           {name}
+          {isAfk && !isEliminated && (
+            <span className="ml-1 text-xs text-yellow-400" title="Déconnecté : sa place et son rôle sont gardés">💤</span>
+          )}
           {isSelf && (
             <span className="ml-1 text-xs text-amber-400">(vous)</span>
           )}

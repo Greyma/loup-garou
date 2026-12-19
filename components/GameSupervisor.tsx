@@ -85,6 +85,10 @@ const GameSupervisor: React.FC<GameSupervisorProps> = ({ socket, gameCode }) => 
   const [isGameStarted, setIsGameStarted] = useState(false);
   const [activeNightRole, setActiveNightRole] = useState<string | null>(null);
   const [restartConfirm, setRestartConfirm] = useState(false);
+  // Le public (spectateurs + éliminés) entend-il la discussion du jour ?
+  const [publicCanHear, setPublicCanHear] = useState(true);
+  // Messages du serveur (résumé de distribution des rôles, erreurs…)
+  const [notice, setNotice] = useState<{ message: string; level: string } | null>(null);
 
   // Speaking state for all players (received from server broadcast)
   const [speakingPlayers, setSpeakingPlayers] = useState<Record<string, boolean>>({});
@@ -118,6 +122,15 @@ const GameSupervisor: React.FC<GameSupervisorProps> = ({ socket, gameCode }) => 
         prev.map((p) => (p.id === playerId ? { ...p, canSpeak } : p))
       );
     });
+
+    const showNotice = (message?: string, level = "info") => {
+      if (!message) return;
+      setNotice({ message, level });
+      setTimeout(() => setNotice((cur) => (cur?.message === message ? null : cur)), 8000);
+    };
+    socket.on("narrator_notice", ({ message, level }: { message: string; level?: string }) => showNotice(message, level));
+    socket.on("error", (payload: { message?: string }) => showNotice(payload?.message, "warning"));
+    socket.on("public_audio_updated", ({ canHear }: { canHear: boolean }) => setPublicCanHear(canHear));
 
     socket.on("audio_updated_by_role", ({ roleName, canListen }) => {
       setAudioByRole((prev) => ({ ...prev, [roleName]: canListen }));
@@ -226,6 +239,9 @@ const GameSupervisor: React.FC<GameSupervisorProps> = ({ socket, gameCode }) => 
       socket.off("game_status");
       socket.off("player_eliminated");
       socket.off("game_restarted");
+      socket.off("narrator_notice");
+      socket.off("error");
+      socket.off("public_audio_updated");
     };
   }, [socket, gameCode]);
 
@@ -328,6 +344,12 @@ const GameSupervisor: React.FC<GameSupervisorProps> = ({ socket, gameCode }) => 
     }
   };
 
+  const togglePublicAudio = () => {
+    if (!socket) return;
+    socket.emit("set_public_audio", { roomCode: gameCode, canHear: !publicCanHear });
+    setPublicCanHear(!publicCanHear);
+  };
+
   const setDayNight = (day: boolean) => {
     if (socket) socket.emit("set_day_night", { roomCode: gameCode, isDay: day });
     setIsDay(day);
@@ -404,6 +426,18 @@ const GameSupervisor: React.FC<GameSupervisorProps> = ({ socket, gameCode }) => 
           Supervision : {gameCode}
         </motion.h2>
 
+        {notice && (
+          <div
+            className={`mb-3 mx-auto max-w-3xl px-4 py-2 rounded-lg text-sm text-center border ${
+              notice.level === "warning"
+                ? "bg-yellow-900/50 border-yellow-600/60 text-yellow-200"
+                : "bg-blue-900/40 border-blue-500/50 text-blue-200"
+            }`}
+          >
+            {notice.message}
+          </div>
+        )}
+
         {/* Barre de contrôle compacte — tout en horizontal */}
         <div className="mb-3 flex flex-wrap items-center justify-center gap-2 bg-black/40 p-2 rounded-xl border border-gray-700/50">
           {/* Micro narrateur */}
@@ -453,6 +487,19 @@ const GameSupervisor: React.FC<GameSupervisorProps> = ({ socket, gameCode }) => 
               🌙 Nuit
             </button>
           </div>
+
+          {/* Le public entend-il la discussion du jour ? (la nuit, jamais) */}
+          <button
+            onClick={togglePublicAudio}
+            title="Spectateurs et joueurs éliminés : écoute de la discussion du jour. La nuit, le public n'entend jamais rien."
+            className={`px-3 py-1 text-xs font-semibold rounded-lg border transition-all ${
+              publicCanHear
+                ? "bg-purple-700/70 border-purple-400 text-white"
+                : "bg-gray-800 border-gray-600 text-gray-400 hover:bg-gray-700"
+            }`}
+          >
+            👥 Public : {publicCanHear ? "entend le jour" : "n'entend rien"}
+          </button>
 
           {/* Séparateur */}
           <div className="w-px h-6 bg-gray-600" />

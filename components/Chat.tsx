@@ -20,6 +20,7 @@ const Chat: React.FC<ChatProps> = ({ socket, gameCode, userName }) => {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isExpanded, setIsExpanded] = useState(true);
+  const [denied, setDenied] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -39,6 +40,15 @@ const Chat: React.FC<ChatProps> = ({ socket, gameCode, userName }) => {
     const joinChat = () => socket.emit("join_chat", { gameCode, userName });
     joinChat();
     socket.on("connect", joinChat);
+
+    // Historique récent (renvoyé à chaque arrivée / reconnexion)
+    socket.on("chat_history", (history: Message[]) => {
+      setDenied(null);
+      setMessages(history.map((m) => ({ ...m, timestamp: new Date(m.timestamp) })));
+    });
+
+    // Accès refusé (joueur vivant) : le chat est réservé au public
+    socket.on("chat_denied", ({ message }: { message: string }) => setDenied(message));
 
     // Écouter les messages
     socket.on("chat_message", (message: Message) => {
@@ -76,6 +86,8 @@ const Chat: React.FC<ChatProps> = ({ socket, gameCode, userName }) => {
     return () => {
       socket.off("connect", joinChat);
       socket.off("chat_message");
+      socket.off("chat_history");
+      socket.off("chat_denied");
       socket.off("chat_user_joined");
       socket.off("chat_user_left");
     };
@@ -164,6 +176,9 @@ const Chat: React.FC<ChatProps> = ({ socket, gameCode, userName }) => {
           >
             {/* Zone des messages */}
             <div className="flex-1 overflow-y-auto p-3 space-y-2" style={{ maxHeight: "350px" }}>
+              {denied && (
+                <p className="text-center text-xs text-yellow-400 py-2">{denied}</p>
+              )}
               {messages.length === 0 ? (
                 <div className="text-center text-gray-500 py-8">
                   <svg

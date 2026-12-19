@@ -71,6 +71,8 @@ interface Player {
   role?: string;
   canSpeak: boolean;
   isEliminated?: boolean;
+  isAfk?: boolean;
+  odUserId?: string | null;
 }
 
 interface VoteResults {
@@ -98,6 +100,9 @@ const GamePage = () => {
   const [gameRole, setGameRole] = useState<string | null>(null);
   const [gameRoleDescription, setGameRoleDescription] = useState<string>("");
   const [showRoleReveal, setShowRoleReveal] = useState(false);
+  // Message d'information temporaire (erreur, arrivée en spectateur, éjection…)
+  const [notice, setNotice] = useState<string | null>(null);
+  const [narratorConnected, setNarratorConnected] = useState(true);
 
   // Vote states
   const [voteActive, setVoteActive] = useState(false);
@@ -194,14 +199,20 @@ const GamePage = () => {
       }
     });
 
-    newSocket.on("user_joined", ({ userId, role, name }: { userId: string; role?: string; name?: string }) => {
+    newSocket.on("user_joined", ({ userId, odUserId, role, name }: { userId: string; odUserId?: string | null; role?: string; name?: string }) => {
       const userName = name || `Joueur ${userId.slice(0, 4)}`;
-      const newUser = { id: userId, name: userName, role, canSpeak: role !== "spectator" };
+      const newUser = { id: userId, odUserId, name: userName, role, canSpeak: role !== "spectator" };
+      // Un joueur qui revient remplace son entrée « déconnecté »
+      const afkId = odUserId ? `afk_${odUserId}` : null;
 
       if (role === "spectator") {
         setSpectators((prev) => (prev.some((s) => s.id === userId) ? prev : [...prev, newUser]));
       } else {
-        setPlayers((prev) => (prev.some((p) => p.id === userId) ? prev : [...prev, newUser]));
+        setPlayers((prev) => {
+          const existing = afkId ? prev.find((p) => p.id === afkId) : undefined;
+          if (existing) return prev.map((p) => (p.id === afkId ? { ...existing, id: userId, isAfk: false } : p));
+          return prev.some((p) => p.id === userId) ? prev : [...prev, newUser];
+        });
       }
 
       // Vérifier si c'est l'utilisateur actuel
@@ -211,8 +222,13 @@ const GamePage = () => {
       }
     });
 
-    newSocket.on("user_left", ({ userId }: { userId: string }) => {
-      setPlayers((prev) => prev.filter((p) => p.id !== userId));
+    newSocket.on("user_left", ({ userId, afk }: { userId: string; afk?: boolean }) => {
+      // Partie en cours : le joueur garde sa place (marqué déconnecté) ; sinon il disparaît
+      setPlayers((prev) =>
+        afk
+          ? prev.map((p) => (p.id === userId ? { ...p, isAfk: true, canSpeak: false } : p))
+          : prev.filter((p) => p.id !== userId)
+      );
       setSpectators((prev) => prev.filter((s) => s.id !== userId));
       setSpeakingPlayers((prev) => {
         const newState = { ...prev };
@@ -274,12 +290,36 @@ const GamePage = () => {
     });
 
     // Écouter l'assignation du rôle de jeu (loup-garou, villageois, etc.)
-    newSocket.on("game_role_assigned", ({ gameRole, roleDescription }: { gameRole: string; roleDescription: string }) => {
+    // reconnect = true : le joueur revient dans la partie, on restaure son rôle sans rejouer l'animation
+    newSocket.on("game_role_assigned", ({ gameRole, roleDescription, reconnect }: { gameRole: string; roleDescription: string; reconnect?: boolean }) => {
       setGameRole(gameRole);
       setGameRoleDescription(roleDescription || "");
+      if (reconnect) return;
       setShowRoleReveal(true);
       // Masquer l'animation après 5 secondes
       setTimeout(() => setShowRoleReveal(false), 5000);
+    });
+
+    // Messages du serveur à afficher (erreur, arrivée en spectateur…)
+    const showNotice = (message?: string) => {
+      if (!message) return;
+      setNotice(message);
+      setTimeout(() => setNotice((cur) => (cur === message ? null : cur)), 6000);
+    };
+    newSocket.on("notice", ({ message }: { message: string }) => showNotice(message));
+    newSocket.on("error", (payload: { message?: string }) => showNotice(payload?.message));
+
+    newSocket.on("narrator_status", ({ connected }: { connected: boolean }) => {
+      setNarratorConnected(connected);
+    });
+
+    newSocket.on("player_kicked", ({ playerId }: { playerId: string }) => {
+      setPlayers((prev) => prev.filter((p) => p.id !== playerId));
+    });
+
+    newSocket.on("kicked_from_game", ({ message }: { message: string }) => {
+      showNotice(message);
+      setTimeout(() => router.push("/"), 3000);
     });
 
     // Écouter le démarrage de la partie
@@ -297,8 +337,13 @@ const GamePage = () => {
       setShowVoteResults(false);
     });
 
-    newSocket.on("vote_received", ({ totalVotes }: { voterId: string; voterName: string; totalVotes: number }) => {
+    newSocket.on("vote_received", ({ totalVotes }: { voterId?: string; voterName?: string; totalVotes: number }) => {
       setVoteTotalCount(totalVotes);
+    });
+
+    // Vote confirmé par le serveur (aussi renvoyé après une reconnexion)
+    newSocket.on("vote_cast", ({ targetId }: { targetId: string }) => {
+      setMyVote(targetId);
     });
 
     newSocket.on("vote_ended", (results: VoteResults) => {
@@ -371,6 +416,8 @@ const GamePage = () => {
   };
 
   const themeClass = isDay ? "halloween-bg-day" : "halloween-bg-night";
+  // Un joueur éliminé rejoint le public : plus de vote, accès au chat des spectateurs
+  const amEliminated = !isSpectator && !!players.find((p) => p.id === socket?.id)?.isEliminated;
 
   return (
     <>
@@ -412,6 +459,16 @@ const GamePage = () => {
 
       <div className={`min-h-screen text-white p-4 md:p-6 transition-all duration-500 ${themeClass}`}>
         <div className="max-w-7xl mx-auto flex flex-col gap-6">
+          {notice && (
+            <div className="fixed top-4 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-lg bg-black/85 border border-amber-500/60 text-amber-200 text-sm shadow-lg max-w-[90vw] text-center">
+              {notice}
+            </div>
+          )}
+          {!narratorConnected && gameStatus !== "stopped" && (
+            <div className="px-4 py-2 rounded-lg bg-yellow-900/50 border border-yellow-600/50 text-yellow-200 text-sm text-center">
+              ⏳ Le narrateur s&apos;est déconnecté. La partie reprendra à son retour.
+            </div>
+          )}
           {/* En-tête avec informations de la partie */}
           <div className="flex flex-wrap items-center justify-between gap-4">
             {/* Indicateur Jour/Nuit et Statut (LECTURE SEULE) */}
@@ -513,7 +570,7 @@ const GamePage = () => {
               />
 
               {/* ── Panel de vote pour les joueurs (pas les éliminés ni les spectateurs) ── */}
-              {!isSpectator && !players.find(p => p.id === socket?.id)?.isEliminated && (voteActive || showVoteResults) && (
+              {!isSpectator && !amEliminated && (voteActive || showVoteResults) && (
                 <div className="mt-4 p-4 rounded-xl bg-black/60 border border-amber-600/40 backdrop-blur-sm">
                   {/* Vote en cours */}
                   {voteActive && (
@@ -553,6 +610,7 @@ const GamePage = () => {
                                 </span>
                                 <span className="text-sm text-gray-200 truncate group-hover:text-red-300">
                                   {player.name}
+                                  {player.isAfk && <span className="ml-1" title="Déconnecté">💤</span>}
                                 </span>
                               </button>
                             ))}
@@ -614,8 +672,8 @@ const GamePage = () => {
             )}
           </div>
 
-          {/* Chat pour les spectateurs */}
-          {isSpectator && socket && (
+          {/* Chat du public : spectateurs et joueurs éliminés (jamais les joueurs vivants) */}
+          {(isSpectator || amEliminated) && socket && (
             <div className="max-w-2xl mx-auto w-full">
               <Chat
                 socket={socket}
@@ -641,7 +699,13 @@ const GamePage = () => {
               {isSpectator && (
                 <>
                   {" | "}
-                  <span className="text-purple-400">Mode spectateur (chat uniquement)</span>
+                  <span className="text-purple-400">Mode spectateur (écoute le jour + chat du public)</span>
+                </>
+              )}
+              {amEliminated && (
+                <>
+                  {" | "}
+                  <span className="text-gray-300">💀 Éliminé : vous rejoignez le public</span>
                 </>
               )}
             </span>

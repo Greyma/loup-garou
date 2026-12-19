@@ -7,7 +7,7 @@ import { createSocket } from "@/lib/socket";
 import GameList from "@/components/GameList";
 import GameCreator from "@/components/GameCreator";
 import GameLobby from "@/components/GameLobby";
-import { Role, getRoles, loginUser } from "@/lib/api";
+import { Role, getRoles, loginWithRole, getMe } from "@/lib/api";
 
 // Styles globaux pour les effets spéciaux
 const globalStyles = `
@@ -70,12 +70,22 @@ const NarratorPage = () => {
   // Vérifie l’authentification au chargement
   useEffect(() => {
     const token = localStorage.getItem("token");
-    if (token) {
-      setIsAuthenticated(true);
-      initializeSocketAndRoles(token);
-    } else {
+    if (!token) {
       setIsLoading(false); // Pas de token, affiche le formulaire de connexion
+      return;
     }
+    // Seul un compte narrateur peut créer et animer des parties
+    getMe()
+      .then((me) => {
+        if (me.role === "narrator") {
+          setIsAuthenticated(true);
+          initializeSocketAndRoles(token);
+        } else {
+          setAuthError("Connectez-vous avec le compte narrateur.");
+          setIsLoading(false);
+        }
+      })
+      .catch(() => setIsLoading(false));
   }, [router]);
 
   // Initialise Socket.io et charge les rôles une fois authentifié
@@ -126,7 +136,11 @@ const NarratorPage = () => {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const token = await loginUser(username, password);
+      const { token, role } = await loginWithRole(username, password);
+      if (role !== "narrator") {
+        setAuthError("Ce compte n'est pas un compte narrateur.");
+        return;
+      }
       localStorage.setItem("token", token);
       setIsAuthenticated(true);
       setAuthError(null);
@@ -216,12 +230,20 @@ const NarratorPage = () => {
             Panneau du Narrateur
           </motion.h1>
 
-          <button
-            onClick={handleLogout}
-            className="absolute top-4 right-4 bg-red-800/60 hover:bg-red-700/80 text-red-100 p-2 rounded-lg transition-all"
-          >
-            Déconnexion
-          </button>
+          <div className="absolute top-4 right-4 flex gap-2">
+            <button
+              onClick={() => router.push("/monitoring")}
+              className="bg-gray-800/70 hover:bg-gray-700/80 text-gray-100 p-2 rounded-lg transition-all"
+            >
+              📊 Monitoring
+            </button>
+            <button
+              onClick={handleLogout}
+              className="bg-red-800/60 hover:bg-red-700/80 text-red-100 p-2 rounded-lg transition-all"
+            >
+              Déconnexion
+            </button>
+          </div>
 
           {/* Rejoindre une partie existante avec un code */}
           <motion.div
