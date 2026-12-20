@@ -43,6 +43,13 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
   const [isMuted, setIsMuted] = useState(true);
   const [isPTTActive, setIsPTTActive] = useState(false);
   const [isConnected, setIsConnected] = useState(false);
+  // État du micro : ok, refusé, non supporté par le navigateur, ou absent (spectateur)
+  const [micState, setMicState] = useState<"pending" | "ok" | "denied" | "unsupported" | "none">("pending");
+  // État réseau de la voix
+  const [netState, setNetState] = useState<"connecting" | "connected" | "reconnecting" | "failed">("connecting");
+  // Le navigateur bloque la lecture automatique tant que l'utilisateur n'a pas interagi
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const reportRef = useRef<(event: string, detail?: string) => void>(() => {});
 
   const localStreamRef = useRef<MediaStream | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -113,6 +120,48 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
     },
     []
   );
+
+  // Lecture d'un flux distant. Si le navigateur bloque la lecture automatique
+  // (fréquent après un rechargement de page, surtout sur mobile), on le signale
+  // et on affiche un bouton « Activer le son » au lieu d'échouer en silence.
+  const tryPlay = useCallback((el: HTMLAudioElement) => {
+    if (!el.paused) return;
+    el.play().catch((err: Error) => {
+      if (err?.name === "NotAllowedError") {
+        setAudioBlocked(true);
+        reportRef.current("autoplay_blocked");
+      }
+    });
+  }, []);
+
+  const unlockAudio = useCallback(() => {
+    if (audioContextRef.current?.state === "suspended") {
+      audioContextRef.current.resume().catch(() => {});
+    }
+    const els = Object.values(audioElementsRef.current);
+    Promise.all(els.map((el) => (el.paused ? el.play() : Promise.resolve())))
+      .then(() => {
+        setAudioBlocked((was) => {
+          if (was) reportRef.current("autoplay_unlocked");
+          return false;
+        });
+      })
+      .catch(() => {});
+  }, []);
+
+  // Tant que le son est bloqué, n'importe quelle interaction (clic, toucher, touche) le débloque
+  useEffect(() => {
+    if (!audioBlocked) return;
+    const opts = { capture: true } as const;
+    window.addEventListener("pointerdown", unlockAudio, opts);
+    window.addEventListener("touchend", unlockAudio, opts);
+    window.addEventListener("keydown", unlockAudio, opts);
+    return () => {
+      window.removeEventListener("pointerdown", unlockAudio, opts);
+      window.removeEventListener("touchend", unlockAudio, opts);
+      window.removeEventListener("keydown", unlockAudio, opts);
+    };
+  }, [audioBlocked, unlockAudio]);
 
   // Push-to-talk: activer le micro (appui)
   const startPTT = useCallback(() => {
@@ -205,261 +254,260 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
     };
   }, [isNarrator, startPTT, stopPTT]);
 
-  // Effet principal : connexion mediasoup
+  // ── Effet principal : session vocale mediasoup ──
+  // Une « session » = join + transports + consumers. Elle est recréée automatiquement
+  // après une coupure réseau (nouveau socket voice) ou un échec ICE. Avant : une seule
+  // tentative, et la voix restait morte jusqu'au rechargement de la page.
+  // Le micro est optionnel : sans micro (refusé, absent, navigateur intégré), on écoute quand même.
   useEffect(() => {
-    console.log("[VoiceChat] === useEffect INIT === gameCode:", gameCode);
-
-    if (!navigator.mediaDevices?.getUserMedia) {
-      console.error("[VoiceChat] getUserMedia non supporté par ce navigateur");
-      return;
-    }
-
-    // Flag de cancellation pour éviter les actions après unmount (React StrictMode)
     let cancelled = false;
+    let sessionId = 0;
+    let restartTimer: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveFailures = 0;
+    let firstConnect = true;
+    const reported = new Set<string>();
 
     const socket = createSocket("/voice-chat", {
-      reconnectionAttempts: 5,
+      reconnection: true,
+      reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
+      reconnectionDelayMax: 8000,
       timeout: 20000,
       forceNew: true,
     });
     socketRef.current = socket;
 
-    socket.on("connect_error", (err) => {
-      console.error("[VoiceChat] Erreur de connexion voice-chat:", err.message);
-    });
+    // Diagnostic envoyé au serveur (compté dans le monitoring), une fois par type
+    const report = (event: string, detail?: string) => {
+      if (event !== "reconnected" && reported.has(event)) return;
+      reported.add(event);
+      if (socket.connected) socket.emit("voice_report", { event, detail: detail?.slice(0, 80) });
+    };
+    reportRef.current = report;
 
-    // Identification game socket dès la connexion voice
-    socket.on("connect", () => {
-      console.log(`[VoiceChat] Socket voice connecté: ${socket.id}`);
+    const identify = () => {
       const tryRegister = (attempts = 0) => {
-        if (cancelled) return;
+        if (cancelled || !socket.connected) return;
         const gs = gameSocketRef.current;
         if (gs?.id) {
-          console.log(`[VoiceChat] voice connect: register + identify (voiceId=${socket.id}, gameId=${gs.id})`);
           gs.emit("register_voice_socket", { voiceSocketId: socket.id });
           socket.emit("identify_game_socket", { gameSocketId: gs.id, roomCode: gameCode });
         } else if (attempts < 20) {
           setTimeout(() => tryRegister(attempts + 1), 500);
-        } else {
-          console.warn(`[VoiceChat] gameSocket toujours indisponible après 20 tentatives`);
         }
       };
       tryRegister();
-    });
-
-    let localStream: MediaStream | null = null;
-
-    // Attendre que le socket soit connecté
-    const waitForConnection = (): Promise<void> => {
-      if (socket.connected) return Promise.resolve();
-      return new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          socket.off("connect", onConnect);
-          reject(new Error("Timeout: socket voice ne se connecte pas après 15s"));
-        }, 15000);
-        const onConnect = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        socket.once("connect", onConnect);
-      });
     };
 
-    // Helper: requête-réponse Socket.io avec timeout + écoute voice_error
+    // Requête-réponse Socket.io avec timeout + écoute voice_error
     const socketRequest = <T,>(emitEvent: string, emitData: unknown, responseEvent: string, timeoutMs = 15000): Promise<T> => {
       return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
           socket.off(responseEvent, handler);
           socket.off("voice_error", errorHandler);
-          console.error(`[VoiceChat] socketRequest TIMEOUT: ${emitEvent} → ${responseEvent} après ${timeoutMs}ms`);
-          reject(new Error(`Timeout: ${responseEvent} après ${timeoutMs}ms`));
+          reject(new Error(`Timeout: ${responseEvent}`));
         }, timeoutMs);
         const handler = (data: T) => {
           clearTimeout(timer);
           socket.off("voice_error", errorHandler);
-          console.log(`[VoiceChat] socketRequest OK: ${emitEvent} → ${responseEvent}`);
           resolve(data);
         };
         const errorHandler = (err: { message: string }) => {
           clearTimeout(timer);
           socket.off(responseEvent, handler);
-          console.error(`[VoiceChat] socketRequest ERROR: ${emitEvent} → voice_error:`, err.message);
           reject(new Error(`voice_error: ${err.message}`));
         };
         socket.once(responseEvent, handler);
         socket.once("voice_error", errorHandler);
-        console.log(`[VoiceChat] socketRequest EMIT: ${emitEvent}, socket.connected=${socket.connected}`);
         socket.emit(emitEvent, emitData);
       });
     };
 
-    const setupMediasoup = async () => {
+    const SESSION_EVENTS = ["new_consumer", "new_producer", "producer_closed", "consumer_paused", "consumer_resumed", "existing_producers"];
+
+    const teardown = () => {
+      sessionId++;
+      for (const ev of SESSION_EVENTS) socket.off(ev);
+      producerRef.current?.close();
+      producerRef.current = null;
+      for (const [, consumer] of consumersRef.current) consumer.close();
+      consumersRef.current.clear();
+      sendTransportRef.current?.close();
+      sendTransportRef.current = null;
+      recvTransportRef.current?.close();
+      recvTransportRef.current = null;
+      deviceRef.current = null;
+      setRemoteStreams({});
+      setIsConnected(false);
+    };
+
+    // Nouvelle tentative avec attente croissante (2 s, 4 s, 8 s… max 30 s)
+    const scheduleRestart = () => {
+      if (cancelled || restartTimer) return;
+      consecutiveFailures++;
+      setNetState(consecutiveFailures >= 3 ? "failed" : "reconnecting");
+      const delay = Math.min(30000, 2000 * 2 ** (consecutiveFailures - 1));
+      restartTimer = setTimeout(() => {
+        restartTimer = null;
+        if (cancelled) return;
+        teardown();
+        if (socket.connected) startSession();
+      }, delay);
+    };
+
+    // Micro : demandé une seule fois, réutilisé entre les sessions
+    const ensureMic = async (): Promise<MediaStream | null> => {
+      if (isSpectator) {
+        setMicState("none");
+        return null;
+      }
+      const existing = localStreamRef.current;
+      if (existing && existing.getAudioTracks().some((t) => t.readyState === "live")) return existing;
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setMicState("unsupported");
+        report("no_mic_api");
+        return null;
+      }
+      let stream: MediaStream | null = null;
       try {
-        console.log(`[VoiceChat] === setupMediasoup DEBUT === (isSpectator=${isSpectator})`);
-
-        // 1. Obtenir le micro (sauf spectateurs qui n'ont pas besoin de micro)
-        if (!isSpectator) {
-          console.log("[VoiceChat] Demande getUserMedia...");
+        stream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS, video: false });
+      } catch (err1) {
+        const name1 = (err1 as Error)?.name;
+        if (name1 !== "NotAllowedError" && name1 !== "SecurityError") {
           try {
-            localStream = await navigator.mediaDevices.getUserMedia({
-              audio: AUDIO_CONSTRAINTS,
-              video: false,
-            });
-          } catch (mediaErr) {
-            console.error("[VoiceChat] getUserMedia ECHOUE:", mediaErr);
-            console.log("[VoiceChat] Tentative getUserMedia avec contraintes minimales...");
-            localStream = await navigator.mediaDevices.getUserMedia({
-              audio: true,
-              video: false,
-            });
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          } catch (err2) {
+            setMicState("denied");
+            report("mic_denied", (err2 as Error)?.name);
+            return null;
           }
-          if (cancelled) { console.log("[VoiceChat] Annulé après getUserMedia"); return; }
-
-          localStreamRef.current = localStream;
-          console.log("[VoiceChat] getUserMedia OK, tracks:", localStream.getAudioTracks().length);
-
-          // PTT: micro coupé par défaut pour les joueurs
-          if (!isNarrator) {
-            const audioTrack = localStream.getAudioTracks()[0];
-            if (audioTrack) audioTrack.enabled = false;
-          }
-
-          const localAnalyser = setupAudioAnalyser(localStream);
-          localAnalyserRef.current = localAnalyser || null;
         } else {
-          console.log("[VoiceChat] Mode spectateur : pas de micro");
+          setMicState("denied");
+          report("mic_denied", name1);
+          return null;
         }
+      }
+      if (cancelled) {
+        stream.getTracks().forEach((t) => t.stop());
+        return null;
+      }
+      localStreamRef.current = stream;
+      // Push-to-talk : micro coupé par défaut pour les joueurs
+      if (!isNarrator) {
+        const track = stream.getAudioTracks()[0];
+        if (track) track.enabled = false;
+      }
+      localAnalyserRef.current = setupAudioAnalyser(stream) || null;
+      setMicState("ok");
+      return stream;
+    };
 
-        // 2. Attendre la connexion du socket voice
-        console.log("[VoiceChat] Attente connexion socket voice...");
-        await waitForConnection();
-        if (cancelled) { console.log("[VoiceChat] Annulé après waitForConnection"); return; }
-        console.log("[VoiceChat] Socket voice connecté:", socket.id);
+    // Chemin réseau réellement utilisé (UDP direct ou repli TCP), pour le monitoring
+    const reportPath = async (transport: mediasoupTypes.Transport) => {
+      try {
+        const stats = await transport.getStats();
+        const byId = new Map<string, Record<string, unknown>>();
+        let pairId: string | undefined;
+        stats.forEach((st: Record<string, unknown>) => {
+          byId.set(st.id as string, st);
+          if (st.type === "transport" && st.selectedCandidatePairId) pairId = st.selectedCandidatePairId as string;
+        });
+        const pair = pairId
+          ? byId.get(pairId)
+          : [...byId.values()].find((st) => st.type === "candidate-pair" && (st.selected || st.nominated) && st.state === "succeeded");
+        const local = pair ? byId.get(pair.localCandidateId as string) : undefined;
+        report(local?.protocol === "tcp" ? "connected_tcp" : "connected_udp");
+      } catch {
+        report("connected_udp");
+      }
+    };
 
-        // 3. Rejoindre la room et obtenir les capabilities du Router
-        console.log("[VoiceChat] join_room:", gameCode);
+    const watchTransport = (transport: mediasoupTypes.Transport, sid: number) => {
+      transport.on("connectionstatechange", (state) => {
+        if (sid !== sessionId || cancelled) return;
+        if (state === "connected") {
+          consecutiveFailures = 0;
+          setNetState("connected");
+          if (transport.direction === "recv") reportPath(transport);
+        } else if (state === "failed") {
+          report("ice_failed", transport.direction);
+          scheduleRestart();
+        } else if (state === "disconnected") {
+          // ICE se rétablit souvent seul : on lui laisse 5 s
+          setTimeout(() => {
+            if (sid === sessionId && transport.connectionState === "disconnected") scheduleRestart();
+          }, 5000);
+        }
+      });
+    };
+
+    const startSession = async () => {
+      const sid = ++sessionId;
+      const stale = () => cancelled || sid !== sessionId;
+      try {
+        const stream = await ensureMic();
+        if (stale()) return;
+
         const { routerRtpCapabilities } = await socketRequest<{ routerRtpCapabilities: mediasoupTypes.RtpCapabilities }>(
           "join_room", gameCode, "room_joined"
         );
-        if (cancelled) { console.log("[VoiceChat] Annulé après join_room"); return; }
-        console.log("[VoiceChat] room_joined reçu, codecs:", routerRtpCapabilities.codecs?.length);
+        if (stale()) return;
 
-        // 4. Créer le Device mediasoup et charger les capabilities
         const device = new Device();
         await device.load({ routerRtpCapabilities });
-        if (cancelled) return;
+        if (stale()) return;
         deviceRef.current = device;
-        console.log("[VoiceChat] Device chargé, canProduce audio:", device.canProduce("audio"));
+        socket.emit("set_rtp_capabilities", { roomCode: gameCode, rtpCapabilities: device.rtpCapabilities });
 
-        // Envoyer nos rtpCapabilities au serveur (nécessaire pour créer des consumers)
-        socket.emit("set_rtp_capabilities", {
-          roomCode: gameCode,
-          rtpCapabilities: device.rtpCapabilities,
-        });
-
-        // 5. Créer le Send Transport + Producer (sauf spectateurs)
-        if (!isSpectator) {
-          console.log("[VoiceChat] Création send transport...");
-          const sendTransportParams = await socketRequest<{
+        // Envoi (seulement si on a un micro)
+        if (stream) {
+          const sp = await socketRequest<{
             id: string;
             iceParameters: mediasoupTypes.IceParameters;
             iceCandidates: mediasoupTypes.IceCandidate[];
             dtlsParameters: mediasoupTypes.DtlsParameters;
           }>("create_send_transport", { roomCode: gameCode }, "send_transport_created");
-          if (cancelled) return;
-
-          const sendTransport = device.createSendTransport({
-            id: sendTransportParams.id,
-            iceParameters: sendTransportParams.iceParameters,
-            iceCandidates: sendTransportParams.iceCandidates,
-            dtlsParameters: sendTransportParams.dtlsParameters,
-          });
+          if (stale()) return;
+          const sendTransport = device.createSendTransport(sp);
           sendTransportRef.current = sendTransport;
-          console.log("[VoiceChat] Send transport créé:", sendTransport.id);
-
+          watchTransport(sendTransport, sid);
           sendTransport.on("connect", ({ dtlsParameters }, callback, errback) => {
-            console.log("[VoiceChat] Send transport connect (DTLS)...");
-            socketRequest<{ direction: string }>(
-              "connect_transport",
-              { roomCode: gameCode, dtlsParameters, direction: "send" },
-              "send_transport_connected"
-            ).then(() => {
-              console.log("[VoiceChat] Send transport connecté ✓");
-              callback();
-            }).catch((err) => {
-              console.error("[VoiceChat] Send transport connect ERREUR:", err);
-              errback(err);
-            });
+            socketRequest("connect_transport", { roomCode: gameCode, dtlsParameters, direction: "send" }, "send_transport_connected")
+              .then(() => callback())
+              .catch(errback);
           });
-
           sendTransport.on("produce", ({ kind, rtpParameters }, callback, errback) => {
-            console.log("[VoiceChat] Produce demandé:", kind);
-            socketRequest<{ producerId: string }>(
-              "produce",
-              { roomCode: gameCode, kind, rtpParameters },
-              "produced"
-            ).then(({ producerId }) => {
-              console.log("[VoiceChat] Producer créé:", producerId);
-              callback({ id: producerId });
-            }).catch((err) => {
-              console.error("[VoiceChat] Produce ERREUR:", err);
-              errback(err);
-            });
+            socketRequest<{ producerId: string }>("produce", { roomCode: gameCode, kind, rtpParameters }, "produced")
+              .then(({ producerId }) => callback({ id: producerId }))
+              .catch(errback);
           });
-
-          // 6. Produire l'audio local (déclenche connect + produce)
-          console.log("[VoiceChat] Démarrage production audio...");
-          const audioTrack = localStream!.getAudioTracks()[0];
-          const producer = await sendTransport.produce({ track: audioTrack });
-          if (cancelled) return;
+          const producer = await sendTransport.produce({ track: stream.getAudioTracks()[0] });
+          if (stale()) return;
           producerRef.current = producer;
-          console.log("[VoiceChat] Audio en production ✓ producerId:", producer.id);
-        } else {
-          console.log("[VoiceChat] Mode spectateur : pas de send transport/producer");
         }
 
-        // 7. Créer le Recv Transport
-        console.log("[VoiceChat] Création recv transport...");
-        const recvTransportParams = await socketRequest<{
+        // Réception
+        const rp = await socketRequest<{
           id: string;
           iceParameters: mediasoupTypes.IceParameters;
           iceCandidates: mediasoupTypes.IceCandidate[];
           dtlsParameters: mediasoupTypes.DtlsParameters;
         }>("create_recv_transport", { roomCode: gameCode }, "recv_transport_created");
-        if (cancelled) return;
-
-        const recvTransport = device.createRecvTransport({
-          id: recvTransportParams.id,
-          iceParameters: recvTransportParams.iceParameters,
-          iceCandidates: recvTransportParams.iceCandidates,
-          dtlsParameters: recvTransportParams.dtlsParameters,
-        });
+        if (stale()) return;
+        const recvTransport = device.createRecvTransport(rp);
         recvTransportRef.current = recvTransport;
-        console.log("[VoiceChat] Recv transport créé:", recvTransport.id);
-
+        watchTransport(recvTransport, sid);
         recvTransport.on("connect", ({ dtlsParameters }, callback, errback) => {
-          console.log("[VoiceChat] Recv transport connect (DTLS)...");
-          socketRequest<{ direction: string }>(
-            "connect_transport",
-            { roomCode: gameCode, dtlsParameters, direction: "recv" },
-            "recv_transport_connected"
-          ).then(() => {
-            console.log("[VoiceChat] Recv transport connecté ✓");
-            callback();
-          }).catch((err) => {
-            console.error("[VoiceChat] Recv transport connect ERREUR:", err);
-            errback(err);
-          });
+          socketRequest("connect_transport", { roomCode: gameCode, dtlsParameters, direction: "recv" }, "recv_transport_connected")
+            .then(() => callback())
+            .catch(errback);
         });
 
-        // 8. Fonction pour consommer un producer distant
+        const consuming = new Set<string>();
         const consumeProducer = (producerVoiceSocketId: string) => {
-          console.log(`[VoiceChat] Demande consume: ${producerVoiceSocketId}`);
           socket.emit("consume", { roomCode: gameCode, producerVoiceSocketId });
         };
 
-        // 9. Handler pour les nouveaux consumers (reçus du serveur)
         socket.on("new_consumer", async (data: {
           consumerId: string;
           producerId: string;
@@ -467,54 +515,40 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
           kind: mediasoupTypes.MediaKind;
           rtpParameters: mediasoupTypes.RtpParameters;
         }) => {
+          if (stale()) return;
+          // Le serveur peut annoncer deux fois le même flux (demande du client + recalcul des
+          // permissions) : sans ce verrou, deux consume() simultanés faisaient échouer le 2e.
+          if (consuming.has(data.producerVoiceSocketId)) return;
+          const existing = consumersRef.current.get(data.producerVoiceSocketId);
+          if (existing && !existing.closed && existing.id === data.consumerId) return;
+          consuming.add(data.producerVoiceSocketId);
           try {
-            console.log(`[VoiceChat] new_consumer reçu: ${data.producerVoiceSocketId} (consumerId=${data.consumerId})`);
-
-            // Vérifier si on a déjà un consumer pour ce producer
-            const existing = consumersRef.current.get(data.producerVoiceSocketId);
-            if (existing && !existing.closed) {
-              console.log(`[VoiceChat] Consumer déjà existant pour ${data.producerVoiceSocketId}, skip`);
-              return;
-            }
-
+            if (existing && !existing.closed) existing.close();
             const consumer = await recvTransport.consume({
               id: data.consumerId,
               producerId: data.producerId,
               kind: data.kind,
               rtpParameters: data.rtpParameters,
             });
-
+            if (stale()) {
+              consumer.close();
+              return;
+            }
             consumersRef.current.set(data.producerVoiceSocketId, consumer);
-
-            // Créer un MediaStream pour cet audio
-            const stream = new MediaStream([consumer.track]);
-
-            setRemoteStreams((prev) => ({
-              ...prev,
-              [data.producerVoiceSocketId]: stream,
-            }));
-
-            // Resume le consumer côté serveur
-            socket.emit("consumer_resume", {
-              roomCode: gameCode,
-              consumerId: data.consumerId,
-            });
-
-            console.log(`[VoiceChat] Consumer actif pour ${data.producerVoiceSocketId}, track: ${consumer.track.readyState}`);
+            setRemoteStreams((prev) => ({ ...prev, [data.producerVoiceSocketId]: new MediaStream([consumer.track]) }));
+            socket.emit("consumer_resume", { roomCode: gameCode, consumerId: data.consumerId });
           } catch (err) {
-            console.error(`[VoiceChat] Erreur création consumer pour ${data.producerVoiceSocketId}:`, err);
+            console.error(`[VoiceChat] Erreur consumer ${data.producerVoiceSocketId}:`, err);
+          } finally {
+            consuming.delete(data.producerVoiceSocketId);
           }
         });
 
-        // 10. Quand un nouveau producer apparaît, demander à le consommer
         socket.on("new_producer", ({ producerVoiceSocketId }: { producerVoiceSocketId: string }) => {
-          console.log(`[VoiceChat] Nouveau producer détecté: ${producerVoiceSocketId}`);
           consumeProducer(producerVoiceSocketId);
         });
 
-        // 11. Quand un producer est fermé (déconnexion)
         socket.on("producer_closed", ({ producerVoiceSocketId }: { producerVoiceSocketId: string }) => {
-          console.log(`[VoiceChat] Producer fermé: ${producerVoiceSocketId}`);
           const consumer = consumersRef.current.get(producerVoiceSocketId);
           if (consumer) {
             consumer.close();
@@ -528,7 +562,6 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
           onSpeakingChange?.(producerVoiceSocketId, false);
         });
 
-        // 12. Consumer pausé/resumé par le serveur (permissions)
         socket.on("consumer_paused", ({ consumerId }: { consumerId: string }) => {
           for (const [, consumer] of consumersRef.current) {
             if (consumer.id === consumerId) {
@@ -547,54 +580,64 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
           }
         });
 
-        // 13. Demander les producers existants
-        console.log("[VoiceChat] Demande producers existants...");
-        socket.emit("get_producers", { roomCode: gameCode });
         socket.on("existing_producers", (producerIds: string[]) => {
-          console.log(`[VoiceChat] ${producerIds.length} producers existants:`, producerIds);
-          for (const id of producerIds) {
-            consumeProducer(id);
-          }
+          for (const id of producerIds) consumeProducer(id);
         });
+        socket.emit("get_producers", { roomCode: gameCode });
 
         setIsConnected(true);
-        console.log("[VoiceChat] === setupMediasoup TERMINÉ AVEC SUCCÈS ===");
-
-        // Identification post-setup
-        const gs = gameSocketRef.current;
-        if (gs?.id) {
-          socket.emit("identify_game_socket", { gameSocketId: gs.id, roomCode: gameCode });
-          gs.emit("register_voice_socket", { voiceSocketId: socket.id });
-        }
+        if (consecutiveFailures === 0) setNetState("connected");
+        identify();
       } catch (err) {
-        console.error("[VoiceChat] === setupMediasoup ERREUR ===", err);
+        if (stale()) return;
+        console.error("[VoiceChat] Erreur de session vocale:", err);
+        report("setup_error", (err as Error)?.message);
+        scheduleRestart();
       }
     };
 
-    setupMediasoup();
+    socket.on("connect", () => {
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
+      identify();
+      if (firstConnect) {
+        firstConnect = false;
+        startSession();
+      } else {
+        // Nouveau socket voice = nouvelle session côté serveur : on reconstruit tout
+        report("reconnected");
+        teardown();
+        startSession();
+      }
+    });
+
+    socket.on("disconnect", () => {
+      if (cancelled) return;
+      setIsConnected(false);
+      setNetState("reconnecting");
+    });
+
+    socket.on("connect_error", (err) => {
+      console.error("[VoiceChat] Connexion voice impossible:", err.message);
+    });
 
     return () => {
-      console.log("[VoiceChat] === CLEANUP ===");
       cancelled = true;
-      // Cleanup
-      producerRef.current?.close();
-      for (const [, consumer] of consumersRef.current) {
-        consumer.close();
-      }
-      consumersRef.current.clear();
-      sendTransportRef.current?.close();
-      recvTransportRef.current?.close();
+      if (restartTimer) clearTimeout(restartTimer);
+      teardown();
       socket.disconnect();
-      if (localStream) {
-        localStream.getTracks().forEach((track) => track.stop());
-      }
+      localStreamRef.current?.getTracks().forEach((track) => track.stop());
+      localStreamRef.current = null;
+      localAnalyserRef.current = null;
       if (audioContextRef.current) {
         audioContextRef.current.close();
         audioContextRef.current = null;
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameCode]);
+  }, [gameCode, isSpectator]);
 
   // Fallback: quand gameSocket arrive après la connexion voice
   useEffect(() => {
@@ -644,15 +687,13 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
         if (audioContextRef.current?.state === "suspended") {
           audioContextRef.current.resume();
         }
-        Object.values(audioElementsRef.current).forEach((el) => {
-          if (el.paused) el.play().catch(() => {});
-        });
+        Object.values(audioElementsRef.current).forEach(tryPlay);
       }
     };
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
-  }, []);
+  }, [tryPlay]);
 
   // Détection de parole du micro local uniquement (les flux distants ne sont plus analysés :
   // l'état "parle" de chacun arrive déjà par le serveur)
@@ -698,60 +739,39 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
         }
       }
 
-      // Détecter la transition nuit→jour (canHearIds passe de [] à null)
-      const prevPerms = voicePermissionsRef.current;
-      const wassilent = prevPerms && Array.isArray(prevPerms.canHearIds) && prevPerms.canHearIds.length === 0;
-      const nowHearing = perms.canHearIds === null || perms.canHearIds === undefined;
-      const transitionToHearing = wassilent && nowHearing;
-
-      // Résumer l'AudioContext si suspendu (crucial après une période de silence)
-      if (transitionToHearing && audioContextRef.current?.state === "suspended") {
+      // Qui entend qui est décidé uniquement par le serveur (consumers mediasoup en pause).
+      // Avant, le client mutait aussi les flux d'après une liste d'identifiants qui pouvait
+      // être périmée après une reconnexion : certains joueurs restaient muets pour d'autres.
+      if (audioContextRef.current?.state === "suspended") {
         audioContextRef.current.resume().catch(() => {});
       }
-
-      // Muter/demuter côté client en backup (le serveur gère les consumers)
-      Object.entries(audioElementsRef.current).forEach(([peerId, audioEl]) => {
-        let shouldBeMuted = false; // Par défaut non-muté
-        if (isNarrator) {
-          shouldBeMuted = false; // Narrateur entend toujours tout
-        } else if (perms.canHearIds === null || perms.canHearIds === undefined) {
-          shouldBeMuted = false;
-        } else {
-          shouldBeMuted = !perms.canHearIds.includes(peerId);
-        }
-        audioEl.muted = shouldBeMuted;
-        audioEl.volume = shouldBeMuted ? 0 : 1.0;
-
-        if (!shouldBeMuted) {
-          // Force-play: réassigner le srcObject pour relancer le flux après silence
-          if (transitionToHearing) {
-            const stream = audioEl.srcObject;
-            audioEl.srcObject = null;
-            audioEl.srcObject = stream;
-          }
-          audioEl.play().catch(() => {});
-        }
-      });
+      Object.values(audioElementsRef.current).forEach(tryPlay);
     };
 
     gameSocket.on("voice_permissions", handlePermissions);
     return () => {
       gameSocket.off("voice_permissions", handlePermissions);
     };
-  }, [gameSocket, isNarrator, isMuted, isPTTActive]);
+  }, [gameSocket, isNarrator, isMuted, isPTTActive, tryPlay]);
 
   const getStatusText = () => {
-    if (!isConnected) return "Connexion...";
+    if (netState === "failed") return "Audio bloqué par le réseau, nouvel essai…";
+    if (netState === "reconnecting") return "Reconnexion audio…";
+    if (!isConnected) return "Connexion audio…";
     if (isSpectator) return "Mode écoute";
+    if (micState === "denied") return "Micro refusé : écoute seule";
+    if (micState === "unsupported") return "Micro indisponible ici : écoute seule";
     if (isNarrator) {
       return isMuted ? "Micro coupé" : "Micro actif";
     }
     if (!voicePermissions || !voicePermissions.canSpeak) {
-      return "Parole desactivee";
+      return "Parole désactivée";
     }
     if (isPTTActive) return "Vous parlez...";
     return "Maintenez pour parler";
   };
+
+  const noMic = micState === "denied" || micState === "unsupported";
 
   return (
     <div className="voice-chat-container">
@@ -764,38 +784,8 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
               ref={(el) => {
                 if (el) {
                   audioElementsRef.current[producerVoiceSocketId] = el;
-
-                  // Appliquer les permissions
-                  let shouldBeMuted = false; // Par défaut non-muté (le serveur enforce via mediasoup)
-                  if (isNarrator) {
-                    shouldBeMuted = false; // Narrateur entend toujours tout
-                  } else if (voicePermissions) {
-                    if (
-                      voicePermissions.canHearIds === null ||
-                      voicePermissions.canHearIds === undefined
-                    ) {
-                      shouldBeMuted = false;
-                    } else {
-                      shouldBeMuted = !voicePermissions.canHearIds.includes(producerVoiceSocketId);
-                    }
-                  }
-                  el.muted = shouldBeMuted;
-                  el.volume = shouldBeMuted ? 0 : 1.0;
-
-                  if (el.srcObject !== stream) {
-                    el.srcObject = stream;
-                  }
-
-                  if (el.paused) {
-                    el.play().catch((e) => {
-                      console.warn(`[VoiceChat] Autoplay bloqué pour ${producerVoiceSocketId}:`, e);
-                      const resume = () => {
-                        el.play().catch(() => {});
-                        document.removeEventListener("click", resume);
-                      };
-                      document.addEventListener("click", resume, { once: true });
-                    });
-                  }
+                  if (el.srcObject !== stream) el.srcObject = stream;
+                  tryPlay(el);
                 } else if (audioElementsRef.current[producerVoiceSocketId]) {
                   delete audioElementsRef.current[producerVoiceSocketId];
                 }
@@ -804,6 +794,21 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
               playsInline
             />
           )
+      )}
+
+      {audioBlocked && (
+        <button
+          type="button"
+          onClick={unlockAudio}
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] px-5 py-3 rounded-full bg-amber-500 text-black font-semibold shadow-lg animate-pulse"
+        >
+          🔊 Touchez ici pour activer le son
+        </button>
+      )}
+      {netState === "failed" && !audioBlocked && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[100] max-w-[90vw] px-4 py-2 rounded-lg bg-red-900/90 text-red-100 text-sm shadow-lg text-center">
+          Connexion audio bloquée par votre réseau. Essayez un autre wifi ou la 4G.
+        </div>
       )}
 
       {/* Contrôles micro */}
@@ -816,7 +821,6 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.536 8.464a5 5 0 010 7.072M18.364 5.636a9 9 0 010 12.728M12 12h.01" />
                 </svg>
               </span>
-              <span className="text-sm text-gray-300">{getStatusText()}</span>
             </div>
           ) : isNarrator ? (
             <button
@@ -846,9 +850,9 @@ const VoiceChat: React.FC<VoiceChatProps> = ({
               onMouseLeave={stopPTT}
               onTouchStart={startPTT}
               onTouchEnd={stopPTT}
-              disabled={!voicePermissions || !voicePermissions.canSpeak}
+              disabled={noMic || !voicePermissions || !voicePermissions.canSpeak}
               className={`mic-button p-3 rounded-full transition-all select-none ${
-                !voicePermissions || !voicePermissions.canSpeak
+                noMic || !voicePermissions || !voicePermissions.canSpeak
                   ? "bg-gray-600 cursor-not-allowed opacity-50"
                   : isPTTActive
                     ? "bg-green-500 shadow-lg shadow-green-500/50 scale-110"

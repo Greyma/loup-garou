@@ -266,6 +266,37 @@ export default function MonitoringPage() {
             />
           </div>
 
+          {/* Santé du vocal : diagnostics envoyés par les navigateurs des joueurs */}
+          <section>
+            <h2 className="mb-1 text-sm font-semibold">Santé du vocal</h2>
+            <p className="mb-2 text-xs text-[#a3a3a3]">
+              Remonté par le navigateur de chaque joueur. Beaucoup d’échecs réseau = réseaux qui bloquent les ports audio (relais TURN à prévoir).
+            </p>
+            <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+              <StatTile
+                label="Connexions audio réussies"
+                value={t ? fmtFull(t.voiceOk ?? 0) : "–"}
+                sub={t ? `dont ${fmtFull(t.voiceTcp ?? 0)} via TCP (réseau filtré)` : undefined}
+              />
+              <StatTile
+                label="Échecs réseau audio"
+                value={t ? fmtFull(t.voiceIceFailed ?? 0) : "–"}
+                accent={t && (t.voiceIceFailed ?? 0) > 0 ? "#dc3c3d" : undefined}
+                sub={t ? `${fmtFull(t.voiceSetupErrors ?? 0)} erreurs de démarrage · ${fmtFull(t.voiceReconnects ?? 0)} reconnexions auto` : undefined}
+              />
+              <StatTile
+                label="Micro refusé ou absent"
+                value={t ? fmtFull((t.voiceMicDenied ?? 0) + (t.voiceNoMicApi ?? 0)) : "–"}
+                sub={t ? `${fmtFull(t.voiceNoMicApi ?? 0)} navigateurs sans micro · écoute seule` : undefined}
+              />
+              <StatTile
+                label="Son bloqué par le navigateur"
+                value={t ? fmtFull(t.voiceAutoplayBlocked ?? 0) : "–"}
+                sub={t ? `${fmtFull(t.voiceAutoplayUnlocked ?? 0)} débloqués d’un toucher` : undefined}
+              />
+            </div>
+          </section>
+
           <Card title={`Requêtes ${BUCKET_LABEL[range]}`} subtitle="Tout ce que le serveur reçoit : messages temps réel (jeu, vocal, chat) et appels API" right={<Legend series={reqSeries} />}>
             <StackedBars data={series as never} series={reqSeries} height={240} formatX={fmt.x} formatTip={fmt.tip} />
           </Card>

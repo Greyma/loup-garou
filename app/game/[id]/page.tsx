@@ -91,6 +91,9 @@ const GamePage = () => {
   const [socket, setSocket] = useState<Socket | null>(null);
   const [currentUserName, setCurrentUserName] = useState<string>("");
   const [isSpectator, setIsSpectator] = useState<boolean>(false);
+  // Le vocal ne démarre qu'une fois le rôle confirmé par le serveur : avant, un spectateur
+  // démarrait en mode « joueur » (demande de micro), et si le micro était refusé il n'entendait rien.
+  const [voiceReady, setVoiceReady] = useState(false);
   const [players, setPlayers] = useState<Player[]>([]);
   const [spectators, setSpectators] = useState<Player[]>([]);
   const [gameStatus, setGameStatus] = useState<"in_progress" | "paused" | "stopped">("in_progress");
@@ -150,6 +153,8 @@ const GamePage = () => {
     if (savedRole) {
       setIsSpectator(savedRole === "spectator");
     }
+    // Filet de sécurité si le serveur tarde à confirmer le rôle
+    const voiceFallback = setTimeout(() => setVoiceReady(true), 4000);
     if (savedName) {
       setCurrentUserName(savedName);
     }
@@ -192,7 +197,11 @@ const GamePage = () => {
         const currentPlayer = playersList.find((p) => p.id === newSocket.id);
         const currentSpectator = spectatorsList.find((s) => s.id === newSocket.id);
 
-        setIsSpectator(isCurrentUserSpectator);
+        // Seulement si l'utilisateur figure dans la liste (sinon on garderait un faux « joueur »)
+        if (currentPlayer || currentSpectator) {
+          setIsSpectator(isCurrentUserSpectator);
+          setVoiceReady(true);
+        }
         setCurrentUserName(
           currentPlayer?.name || currentSpectator?.name || `Utilisateur ${newSocket.id.slice(0, 4)}`
         );
@@ -287,6 +296,7 @@ const GamePage = () => {
     // Écouter l'assignation de rôle pour savoir si spectateur
     newSocket.on("role_assigned", ({ role }: { role: string }) => {
       setIsSpectator(role === "spectator");
+      setVoiceReady(true);
     });
 
     // Écouter l'assignation du rôle de jeu (loup-garou, villageois, etc.)
@@ -370,6 +380,7 @@ const GamePage = () => {
     return () => {
       // Nettoyer les timers de speaking
       Object.values(speakingTimers).forEach(clearTimeout);
+      clearTimeout(voiceFallback);
       newSocket.off("connect");
       newSocket.disconnect();
     };
@@ -542,14 +553,18 @@ const GamePage = () => {
 
             {/* Contrôles audio - Joueurs + Spectateurs (écoute seule) */}
             <div className="flex items-center gap-3 bg-black/50 p-3 rounded-xl border border-gray-700">
-              <VoiceChat
-                gameCode={gameCode}
-                showControls={true}
-                onSpeakingChange={handleSpeakingChange}
-                onMuteChange={handleMuteChange}
-                gameSocket={socket}
-                isSpectator={isSpectator}
-              />
+              {voiceReady ? (
+                <VoiceChat
+                  gameCode={gameCode}
+                  showControls={true}
+                  onSpeakingChange={handleSpeakingChange}
+                  onMuteChange={handleMuteChange}
+                  gameSocket={socket}
+                  isSpectator={isSpectator}
+                />
+              ) : (
+                <span className="text-sm text-gray-400">Connexion audio…</span>
+              )}
             </div>
           </div>
 
